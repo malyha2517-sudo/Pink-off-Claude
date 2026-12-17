@@ -1,23 +1,47 @@
-name: APK
-on:
-  push:
-  workflow_dispatch:
+name: Build
+on: workflow_dispatch
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
+        with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - name: Build
+        env: { KEYSTORE_PASSWORD: temppass, KEY_ALIAS: temp, KEY_PASSWORD: temppass }
+        run: |
+          [ -d app ] && keytool -genkeypair -keystore app/release.jks -storepass temppass -keypass temppass -alias temp -keyalg RSA -dname CN=temp
+          cat > /tmp/ver.gradle <<'G'
+          allprojects {
+            plugins.withId('com.android.application') {
+              def ac = extensions.getByName('androidComponents')
+              ac.onVariants(ac.selector().all()) { v ->
+                v.outputs.each {
+                  it.versionCode.set(System.getenv('GITHUB_RUN_NUMBER').toInteger())
+                  it.versionName.set('1.' + System.getenv('GITHUB_RUN_NUMBER'))
+                }
+              }
+            }
+          }
+          G
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then G="sh gradlew"; else G=gradle; fi
+          $G -I /tmp/ver.gradle assembleRelease
+      - name: Sign
+        env:
+          KS: ${{ secrets.KEYSTORE_BASE64 }}
+          SP: ${{ secrets.KEYSTORE_PASSWORD }}
+          AL: ${{ secrets.KEY_ALIAS }}
+          KP: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KS" | base64 -d > /tmp/key.jks
+          APK=$(find . -path '*outputs/apk/*release*' -name '*.apk' | head -1)
+          SIGNER=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner
+          $SIGNER sign --ks /tmp/key.jks --ks-pass env:SP --ks-key-alias "$AL" --key-pass env:KP --out app.apk "$APK"
+      - uses: softprops/action-gh-release@v2
         with:
-          gradle-version: '8.9'
-      - run: unzip -oq '*.zip'
-      - run: gradle assembleDebug --no-daemon
-        working-directory: PinkoffScalper
-      - uses: actions/upload-artifact@v4
-        with:
-          name: PinkoffScalper-apk
-          path: PinkoffScalper/app/build/outputs/apk/debug/*.apk
+          tag_name: v${{ github.run_number }}
+          files: app.apk
